@@ -1,0 +1,1322 @@
+// ═══════════════════════════════════════════════════════════════════════════════
+//  GESTIÓN DE PERSONAL — CÓDIGO MEJORADO v2.0
+//  Incluye: Trabajadores, Fichas, Permisos, Ausencias, Vacaciones,
+//           Licencias, Historial + MÓDULO TELETRABAJO (Ley N°21.220)
+//
+//  MEJORAS APLICADAS:
+//  ✅ Bug crítico corregido: contadores de ausencias y vacaciones separados
+//  ✅ Validación de saldo de vacaciones (no permite saldo negativo sin confirmar)
+//  ✅ Validación de RUT chileno (dígito verificador)
+//  ✅ Validación de formato de fechas dd/mm/aaaa
+//  ✅ Manejo de errores con try/catch en todas las funciones principales
+//  ✅ Helper seleccionarTrabajador() reutilizable (elimina duplicación)
+//  ✅ Lectura de datos en batch con getValues() (mejor rendimiento)
+//  ✅ Auditoría de quién registra cada evento (Session.getActiveUser)
+//  ✅ FIX PDF: doc.saveAndClose() + Utilities.sleep(1500) antes de getAs()
+//  ✅ Col 15 (O) = días ausencias | Col 16 (P) = vacaciones tomadas (separados)
+//  ✅ Col 17 (Q) = saldo vacaciones = N - P
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// ─── CONFIGURACIÓN ────────────────────────────────────────────────────────────
+const HOJA_PERSONAL          = "Personal";
+const HOJA_FORMULARIO        = "Formulario";
+const FILA_INICIO            = 7;
+const COL_NOMBRE             = 2;
+const COL_DIAS_AUSENCIA      = 15;  // Columna O — solo ausencias injustificadas
+const COL_DIAS_VAC_TOMADOS   = 16;  // Columna P — solo vacaciones tomadas
+// Col 14 (N) = días acumulados vacaciones  → fórmula =DATEDIF(J{n},TODAY(),"m")*1.25
+// Col 17 (Q) = saldo vacaciones            → fórmula =N{n}-P{n}
+
+// ─── MENÚ ─────────────────────────────────────────────────────────────────────
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("👥 RRHH")
+    .addItem("➕ Agregar trabajador",                    "agregarTrabajador")
+    .addItem("📋 Abrir ficha trabajador",                "abrirFichaTrabajador")
+    .addItem("✏️ Registrar falta / permiso / licencia",  "registrarEvento")
+    .addItem("✍️ Marcar firma permiso",                  "marcarFirma")
+    .addSeparator()
+    .addItem("🏠 Registrar teletrabajo",                 "registrarTeletrabajo")
+    .addItem("📄 PDF Teletrabajo (re-impresión)",        "generarPDFTeletrabajoManual")
+    .addItem("✍️ Marcar firma teletrabajo",              "marcarFirmaTeletrabajo")
+    .addSeparator()
+    .addItem("🔄 Crear fichas trabajadores existentes",  "crearFichasTodos")
+    .addItem("🏠 Agregar sección teletrabajo a fichas",  "agregarTeletrabajoAtodos")
+    .addSeparator()
+    .addItem("🗑️ Limpiar formulario",                    "limpiarFormulario")
+    .addToUi();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SECCIÓN 7 — HELPERS COMPARTIDOS (declarados arriba para disponibilidad global)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Selecciona un trabajador mediante prompt. Reutilizable en todas las funciones.
+ * Reemplaza el bloque duplicado que antes aparecía en 7 funciones distintas.
+ */
+function seleccionarTrabajador(ui, wsPersonal) {
+  var lastRow = wsPersonal.getLastRow();
+  if (lastRow < FILA_INICIO) { ui.alert("No hay trabajadores registrados."); return null; }
+
+  // Lectura batch en lugar de celda por celda
+  var allData    = wsPersonal.getRange(FILA_INICIO, COL_NOMBRE, lastRow - FILA_INICIO + 1, 1).getValues();
+  var trabajadores = allData
+    .map(function(row, i) { return { nombre: String(row[0]).trim(), fila: FILA_INICIO + i }; })
+    .filter(function(t) { return t.nombre !== ""; });
+
+  if (!trabajadores.length) { ui.alert("No hay trabajadores registrados."); return null; }
+
+  var lista = trabajadores.map(function(t, i) { return (i + 1) + ". " + t.nombre; }).join("\n");
+  var resp  = ui.prompt("👤 Seleccionar trabajador", "Ingresa número o nombre:\n\n" + lista, ui.ButtonSet.OK_CANCEL);
+  if (resp.getSelectedButton() !== ui.Button.OK) return null;
+
+  var input = resp.getResponseText().trim().toLowerCase();
+  var num   = parseInt(input);
+  return (!isNaN(num) && num >= 1 && num <= trabajadores.length)
+    ? trabajadores[num - 1]
+    : trabajadores.find(function(t) { return t.nombre.toLowerCase().indexOf(input) !== -1; }) || null;
+}
+
+function pedirDato(ui, titulo, mensaje, valorDefault) {
+  var r = ui.prompt(titulo, mensaje + (valorDefault ? "\n(dejar vacío = " + valorDefault + ")" : ""), ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return null;
+  var val = r.getResponseText().trim();
+  return val !== "" ? val : (valorDefault || "");
+}
+
+function buscarPrimeraFilaVacia(ws, desdeRow, col) {
+  var lastRow = ws.getLastRow();
+  var n       = Math.max(lastRow - desdeRow + 2, 1);
+  var vals    = ws.getRange(desdeRow, col, n, 1).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    if (vals[i][0] === "") return desdeRow + i;
+  }
+  return lastRow + 1;
+}
+
+function escribirFila(ws, fila, valores) {
+  var cols = ["B", "C", "D", "E", "F", "G", "H", "I"];
+  for (var i = 0; i < valores.length; i++) {
+    ws.getRange(cols[i] + fila)
+      .setValue(valores[i])
+      .setFontFamily("Arial").setFontSize(10)
+      .setBackground("#ffffff")
+      .setBorder(true, true, true, true, true, true, "#cccccc", SpreadsheetApp.BorderStyle.DOTTED);
+  }
+  ws.setRowHeight(fila, 20);
+}
+
+function generarFolio() {
+  var props    = PropertiesService.getScriptProperties();
+  var contador = parseInt(props.getProperty("folio_contador") || "0") + 1;
+  props.setProperty("folio_contador", String(contador));
+  return "PRM-" + new Date().getFullYear() + "-" + String(contador).padStart(4, "0");
+}
+
+function generarFolioTeletrabajo() {
+  var props    = PropertiesService.getScriptProperties();
+  var contador = parseInt(props.getProperty("folio_teletrabajo") || "0") + 1;
+  props.setProperty("folio_teletrabajo", String(contador));
+  return "TEL-" + new Date().getFullYear() + "-" + String(contador).padStart(4, "0");
+}
+
+function obtenerCarpeta(nombre) {
+  var carpetas = DriveApp.getFoldersByName(nombre);
+  if (carpetas.hasNext()) return carpetas.next();
+  return DriveApp.createFolder(nombre);
+}
+
+/** Valida RUT chileno incluyendo dígito verificador */
+function validarRUT(rut) {
+  rut = String(rut).replace(/\./g, "").replace(/-/g, "").toUpperCase().trim();
+  if (rut.length < 2) return false;
+  var cuerpo = rut.slice(0, -1);
+  var dv     = rut.slice(-1);
+  var suma   = 0, multiplo = 2;
+  for (var i = cuerpo.length - 1; i >= 0; i--) {
+    if (isNaN(parseInt(cuerpo[i]))) return false;
+    suma += parseInt(cuerpo[i]) * multiplo;
+    multiplo = multiplo < 7 ? multiplo + 1 : 2;
+  }
+  var dvEsperado = 11 - (suma % 11);
+  var dvCalc = dvEsperado === 11 ? "0" : dvEsperado === 10 ? "K" : String(dvEsperado);
+  return dv === dvCalc;
+}
+
+/** Valida fecha en formato dd/mm/aaaa o bien objeto Date válido */
+function validarFecha(fechaStr) {
+  if (!fechaStr || String(fechaStr).trim() === "") return false;
+  if (fechaStr instanceof Date && !isNaN(fechaStr)) return true;
+  var partes = String(fechaStr).trim().split("/");
+  if (partes.length !== 3) return false;
+  var d = parseInt(partes[0]), m = parseInt(partes[1]), a = parseInt(partes[2]);
+  if (isNaN(d) || isNaN(m) || isNaN(a)) return false;
+  if (d < 1 || d > 31 || m < 1 || m > 12 || a < 1900 || a > 2100) return false;
+  var fecha = new Date(a, m - 1, d);
+  return fecha.getDate() === d && fecha.getMonth() === m - 1 && fecha.getFullYear() === a;
+}
+
+/** Obtiene el email del usuario activo para auditoría */
+function obtenerUsuarioActivo() {
+  try { return Session.getActiveUser().getEmail() || "desconocido"; }
+  catch (e) { return "desconocido"; }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SECCIÓN 1 — TRABAJADORES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function agregarTrabajador() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsForm     = ss.getSheetByName(HOJA_FORMULARIO);
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+
+    if (!wsForm || !wsPersonal) {
+      SpreadsheetApp.getUi().alert("❌ No se encontró una de las hojas necesarias (Formulario o Personal).");
+      return;
+    }
+
+    var datos = wsForm.getRange("C2:C17").getValues();
+    var nombre       = datos[0][0];
+    var rut          = datos[1][0];
+    var fNac         = datos[2][0];
+    var cargo        = datos[3][0];
+    var area         = datos[4][0];
+    var tipoContrato = datos[5][0];
+    var duracion     = datos[6][0];
+    var fIngreso     = datos[7][0];
+    var fEgreso      = datos[8][0];
+    var fTermino     = datos[9][0];
+    var sueldo       = datos[10][0];
+    var banco        = datos[11][0];
+    var tipoCuenta   = datos[12][0];
+    var nCuenta      = datos[13][0];
+    var email        = datos[14][0];
+
+    if (!nombre || !rut || !cargo || !fIngreso || !sueldo) {
+      var faltantes = [];
+      if (!nombre)   faltantes.push("• Nombre completo (C2)");
+      if (!rut)      faltantes.push("• RUT (C3)");
+      if (!cargo)    faltantes.push("• Cargo (C5)");
+      if (!fIngreso) faltantes.push("• Fecha de ingreso (C9)");
+      if (!sueldo)   faltantes.push("• Sueldo base (C12)");
+      SpreadsheetApp.getUi().alert("⚠️ Faltan datos obligatorios", faltantes.join("\n"), SpreadsheetApp.getUi().ButtonSet.OK);
+      return;
+    }
+
+    if (!validarRUT(rut)) {
+      SpreadsheetApp.getUi().alert("❌ RUT inválido",
+        "El RUT '" + rut + "' no es válido.\nVerifique el formato (ej: 12.345.678-9) y el dígito verificador.",
+        SpreadsheetApp.getUi().ButtonSet.OK);
+      return;
+    }
+
+    if (!validarFecha(fIngreso)) {
+      SpreadsheetApp.getUi().alert("❌ Fecha inválida",
+        "La fecha de ingreso no es válida. Use el formato dd/mm/aaaa.",
+        SpreadsheetApp.getUi().ButtonSet.OK);
+      return;
+    }
+
+    var fechaTermino  = fEgreso || fTermino || "-";
+    var partesBanco   = [];
+    if (banco)      partesBanco.push(banco);
+    if (tipoCuenta) partesBanco.push(tipoCuenta);
+    if (nCuenta)    partesBanco.push(String(nCuenta));
+    if (email)      partesBanco.push(email);
+    var datosBancarios = partesBanco.join("\n");
+
+    var nr      = FILA_INICIO;
+    var colVals = wsPersonal.getRange(FILA_INICIO, COL_NOMBRE, wsPersonal.getLastRow() + 1, 1).getValues();
+    for (var i = 0; i < colVals.length; i++) {
+      if (colVals[i][0] !== "") nr = FILA_INICIO + i + 1;
+    }
+
+    // Col 15 = ausencias (0), Col 16 = vacaciones tomadas (0) — SEPARADOS
+    var filaData = [
+      nombre, rut, fNac || "", cargo, area || "", "",
+      tipoContrato || "", duracion || "-", fIngreso || "",
+      fechaTermino, Number(sueldo) || 0, datosBancarios,
+      "", 0, 0
+    ];
+    wsPersonal.getRange(nr, COL_NOMBRE, 1, filaData.length).setValues([filaData]);
+
+    if (fNac instanceof Date && !isNaN(fNac))
+      wsPersonal.getRange(nr, 4).setValue(fNac).setNumberFormat("DD/MM/YYYY");
+    if (fIngreso instanceof Date && !isNaN(fIngreso))
+      wsPersonal.getRange(nr, 10).setValue(fIngreso).setNumberFormat("DD/MM/YYYY");
+    if (fechaTermino instanceof Date && !isNaN(fechaTermino))
+      wsPersonal.getRange(nr, 11).setValue(fechaTermino).setNumberFormat("DD/MM/YYYY");
+
+    wsPersonal.getRange(nr, 7).setFormula('=DATEDIF(D' + nr + ',TODAY(),"y")');
+    wsPersonal.getRange(nr, 14).setFormula('=DATEDIF(J' + nr + ',TODAY(),"m")*1.25');
+    wsPersonal.getRange(nr, 17).setFormula('=N' + nr + '-P' + nr);   // saldo = acumulado - tomados
+    wsPersonal.getRange(nr, 12).setNumberFormat("$#,##0");
+
+    var refRow = nr - 1;
+    if (refRow >= FILA_INICIO)
+      wsPersonal.getRange(refRow, COL_NOMBRE, 1, 15)
+        .copyFormatToRange(wsPersonal, COL_NOMBRE, 17, nr, nr);
+
+    crearFicha(ss, nombre, rut, cargo, area, tipoContrato, fIngreso, fechaTermino, sueldo);
+    wsForm.getRange("C2:C17").clearContent();
+    ss.setActiveSheet(wsPersonal);
+    wsPersonal.setActiveRange(wsPersonal.getRange(nr, COL_NOMBRE));
+    SpreadsheetApp.getUi().alert("✅ Trabajador agregado",
+      nombre + " fue ingresado en la fila " + nr + " y se creó su ficha personal.",
+      SpreadsheetApp.getUi().ButtonSet.OK);
+
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error inesperado", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("agregarTrabajador:", e);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SECCIÓN 2 — FICHAS DE TRABAJADORES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function crearFicha(ss, nombre, rut, cargo, area, tipoContrato, fIngreso, fTermino, sueldo) {
+  var nombreHoja = "📋 " + nombre.split(" ").slice(0, 2).join(" ");
+  if (ss.getSheetByName(nombreHoja)) return;
+
+  var ws = ss.insertSheet(nombreHoja);
+  ws.setTabColor("#4a86e8");
+  ws.setColumnWidth(1, 18);
+  ws.setColumnWidth(2, 160);
+  ws.setColumnWidth(3, 130);
+  ws.setColumnWidth(4, 130);
+  ws.setColumnWidth(5, 180);
+  ws.setColumnWidth(6, 100);
+  ws.setColumnWidth(7, 120);
+  ws.setColumnWidth(8, 120);
+  ws.setColumnWidth(9, 120);
+
+  ws.getRange("B1:I1").merge();
+  ws.getRange("B1").setValue("FICHA DEL TRABAJADOR")
+    .setFontFamily("Arial").setFontSize(13).setFontWeight("bold")
+    .setFontColor("#FFFFFF").setBackground("#2c3e50")
+    .setHorizontalAlignment("center").setVerticalAlignment("middle");
+  ws.setRowHeight(1, 36);
+
+  var info = [
+    ["Nombre",        nombre],
+    ["RUT",           rut],
+    ["Cargo",         cargo],
+    ["Área",          area || ""],
+    ["Tipo contrato", tipoContrato || ""],
+    ["Fecha ingreso", fIngreso instanceof Date ? Utilities.formatDate(fIngreso, Session.getScriptTimeZone(), "dd/MM/yyyy") : (fIngreso || "")],
+    ["Fecha término", fTermino instanceof Date ? Utilities.formatDate(fTermino, Session.getScriptTimeZone(), "dd/MM/yyyy") : (fTermino || "-")],
+    ["Sueldo base",   "$ " + Number(sueldo).toLocaleString("es-CL")]
+  ];
+
+  for (var i = 0; i < info.length; i++) {
+    var row = i + 2;
+    ws.getRange("B" + row).setValue(info[i][0])
+      .setFontFamily("Arial").setFontSize(10).setFontWeight("bold")
+      .setFontColor("#555555").setBackground("#f2f2f2");
+    ws.getRange("C" + row + ":I" + row).merge();
+    ws.getRange("C" + row).setValue(info[i][1])
+      .setFontFamily("Arial").setFontSize(10).setFontColor("#000000");
+    ws.setRowHeight(row, 22);
+  }
+
+  var secciones = [
+    { titulo: "PERMISOS",                        color: "#1a73e8", startRow: 11,
+      headers: ["Fecha", "Días", "Tipo (con/sin goce)", "Motivo", "Autorizado por", "Firma trabajador", "Firma jefe área", "Firma RRHH"] },
+    { titulo: "AUSENCIAS SIN JUSTIFICACIÓN",     color: "#d93025", startRow: 17,
+      headers: ["Fecha", "Días", "Descuento ($)", "Observación", "", "", "", ""] },
+    { titulo: "VACACIONES TOMADAS",              color: "#188038", startRow: 23,
+      headers: ["Fecha desde", "Fecha hasta", "Días tomados", "Saldo anterior", "Saldo restante", "Observación", "", ""] },
+    { titulo: "LICENCIAS MÉDICAS",               color: "#e37400", startRow: 29,
+      headers: ["Fecha desde", "Fecha hasta", "Días", "Tipo licencia", "N° folio", "Observación", "", ""] },
+    { titulo: "HISTORIAL — CAMBIOS Y ANOTACIONES", color: "#7b2d8b", startRow: 35,
+      headers: ["Fecha", "Tipo de registro", "Detalle / Descripción", "Valor anterior", "Valor nuevo", "Observación", "Registrado por", ""] }
+  ];
+
+  var cols = ["B", "C", "D", "E", "F", "G", "H", "I"];
+
+  for (var s = 0; s < secciones.length; s++) {
+    var sec = secciones[s];
+    var r   = sec.startRow;
+    ws.setRowHeight(r - 1, 10);
+    ws.getRange("B" + r + ":I" + r).merge();
+    ws.getRange("B" + r).setValue(sec.titulo)
+      .setFontFamily("Arial").setFontSize(10).setFontWeight("bold")
+      .setFontColor("#FFFFFF").setBackground(sec.color)
+      .setHorizontalAlignment("left").setVerticalAlignment("middle");
+    ws.setRowHeight(r, 24);
+    var hr = r + 1;
+    for (var c = 0; c < sec.headers.length; c++) {
+      if (sec.headers[c]) {
+        ws.getRange(cols[c] + hr).setValue(sec.headers[c])
+          .setFontFamily("Arial").setFontSize(9).setFontWeight("bold")
+          .setFontColor("#444444").setBackground("#e8e8e8")
+          .setHorizontalAlignment("center");
+      }
+    }
+    ws.setRowHeight(hr, 20);
+    for (var dr = hr + 1; dr <= hr + 3; dr++) {
+      for (var c2 = 0; c2 < cols.length; c2++) {
+        ws.getRange(cols[c2] + dr)
+          .setBackground("#ffffff").setFontFamily("Arial").setFontSize(10)
+          .setBorder(true, true, true, true, true, true, "#cccccc", SpreadsheetApp.BorderStyle.DOTTED);
+      }
+      ws.setRowHeight(dr, 20);
+    }
+  }
+
+  var fechaHoy = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy");
+  var histRow  = 37;
+  var usuario  = obtenerUsuarioActivo();
+  ws.getRange("B" + histRow).setValue(fechaHoy).setFontFamily("Arial").setFontSize(10);
+  ws.getRange("C" + histRow).setValue("Ingreso").setFontFamily("Arial").setFontSize(10).setFontColor("#1a73e8").setFontWeight("bold");
+  ws.getRange("D" + histRow).setValue("Trabajador ingresado al sistema").setFontFamily("Arial").setFontSize(10);
+  ws.getRange("E" + histRow).setValue("").setFontFamily("Arial").setFontSize(10);
+  ws.getRange("F" + histRow).setValue(tipoContrato || "").setFontFamily("Arial").setFontSize(10);
+  ws.getRange("H" + histRow).setValue(usuario).setFontFamily("Arial").setFontSize(9).setFontColor("#888888");
+
+  ws.getRange("A:A").setBackground("#f9f9f9");
+  ws.setFrozenRows(1);
+  agregarSeccionTeletrabajo(ws);
+}
+
+function crearFichasTodos() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    if (!wsPersonal) { SpreadsheetApp.getUi().alert("❌ No se encontró la hoja 'Personal'."); return; }
+
+    var lastRow = wsPersonal.getLastRow();
+    if (lastRow < FILA_INICIO) { SpreadsheetApp.getUi().alert("No hay trabajadores registrados."); return; }
+
+    // Lectura batch de todos los datos necesarios en una sola llamada
+    var allData  = wsPersonal.getRange(FILA_INICIO, COL_NOMBRE, lastRow - FILA_INICIO + 1, 11).getValues();
+    var creadas = 0, omitidas = 0;
+
+    for (var i = 0; i < allData.length; i++) {
+      var row    = allData[i];
+      var nombre = String(row[0]).trim();
+      if (!nombre) continue;
+      var nombreHoja = "📋 " + nombre.split(" ").slice(0, 2).join(" ");
+      if (ss.getSheetByName(nombreHoja)) { omitidas++; continue; }
+      crearFicha(ss, nombre, row[1], row[3], row[4], row[6], row[8], row[9], row[10]);
+      creadas++;
+      Utilities.sleep(150);
+    }
+
+    SpreadsheetApp.getUi().alert("✅ Proceso completado",
+      "Fichas creadas: " + creadas + "\nFichas omitidas (ya existían): " + omitidas,
+      SpreadsheetApp.getUi().ButtonSet.OK);
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error al crear fichas", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("crearFichasTodos:", e);
+  }
+}
+
+function abrirFichaTrabajador() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    var ui         = SpreadsheetApp.getUi();
+    var trabajador = seleccionarTrabajador(ui, wsPersonal);
+    if (!trabajador) { ui.alert("❌ No se encontró ese trabajador."); return; }
+    var wsFicha = ss.getSheetByName("📋 " + trabajador.nombre.split(" ").slice(0, 2).join(" "));
+    if (!wsFicha) {
+      ui.alert("⚠️ La ficha de " + trabajador.nombre + " no existe aún. Usa 'Crear fichas' primero.");
+      return;
+    }
+    ss.setActiveSheet(wsFicha);
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("abrirFichaTrabajador:", e);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SECCIÓN 3 — REGISTRAR EVENTOS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function registrarEvento() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    var ui         = SpreadsheetApp.getUi();
+
+    var trabajador = seleccionarTrabajador(ui, wsPersonal);
+    if (!trabajador) { ui.alert("❌ No se encontró ese trabajador. Intenta de nuevo."); return; }
+
+    var resp2 = ui.prompt(
+      "📋 Paso 2 — Tipo de registro",
+      "¿Qué quieres registrar para " + trabajador.nombre + "?\n\n" +
+      "1. Permiso (con/sin goce)\n2. Ausencia sin justificación\n" +
+      "3. Vacaciones tomadas\n4. Licencia médica\n5. Historial (cargo, sueldo, contrato, amonestación)",
+      ui.ButtonSet.OK_CANCEL
+    );
+    if (resp2.getSelectedButton() !== ui.Button.OK) return;
+
+    var tipo = parseInt(resp2.getResponseText().trim());
+    if (isNaN(tipo) || tipo < 1 || tipo > 5) { ui.alert("❌ Opción no válida. Ingresa un número del 1 al 5."); return; }
+
+    var nombreHoja = "📋 " + trabajador.nombre.split(" ").slice(0, 2).join(" ");
+    var wsFicha    = ss.getSheetByName(nombreHoja);
+    if (!wsFicha) {
+      ui.alert("⚠️ La ficha de " + trabajador.nombre + " no existe. Usa 'Crear fichas' primero.");
+      return;
+    }
+
+    var hoy     = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy");
+    var usuario = obtenerUsuarioActivo();
+
+    // ── PERMISO ────────────────────────────────────────────────────────────────
+    if (tipo === 1) {
+      var fecha    = pedirDato(ui, "📅 Permiso — Fecha",          "Fecha del permiso (dd/mm/aaaa):", hoy);
+      if (fecha === null) return;
+      if (!validarFecha(fecha)) { ui.alert("❌ Fecha inválida. Use dd/mm/aaaa."); return; }
+      var dias     = pedirDato(ui, "📅 Permiso — Días",           "¿Cuántos días?", "1");
+      if (dias === null) return;
+      var goce     = pedirDato(ui, "📅 Permiso — Tipo",           "¿Con o sin goce de sueldo? (con / sin)", "con");
+      if (goce === null) return;
+      var motivo   = pedirDato(ui, "📅 Permiso — Motivo",         "Motivo del permiso:", "");
+      if (motivo === null) return;
+      var autoriza = pedirDato(ui, "📅 Permiso — Autorizado por", "¿Quién autoriza?", "");
+      if (autoriza === null) return;
+      var obs1     = pedirDato(ui, "📅 Permiso — Observación",    "Observación (opcional):", "");
+      if (obs1 === null) return;
+
+      var fila1    = buscarPrimeraFilaVacia(wsFicha, 13, 2);
+      var colsPerm = ["B", "C", "D", "E", "F", "G", "H", "I"];
+      var valsPerm = [fecha, dias, "Permiso " + goce + " goce", motivo, autoriza, "⏳", "⏳", "⏳"];
+      for (var ci = 0; ci < colsPerm.length; ci++) {
+        wsFicha.getRange(colsPerm[ci] + fila1)
+          .setValue(valsPerm[ci]).setFontFamily("Arial").setFontSize(10)
+          .setBackground("#ffffff")
+          .setBorder(true, true, true, true, true, true, "#cccccc", SpreadsheetApp.BorderStyle.DOTTED);
+      }
+      wsFicha.setRowHeight(fila1, 20);
+      if (wsFicha.getRange(12, 7).getValue() === "") {
+        wsFicha.getRange(12, 7).setValue("Firma trabajador").setFontSize(9).setFontWeight("bold").setBackground("#e8e8e8").setHorizontalAlignment("center");
+        wsFicha.getRange(12, 8).setValue("Firma jefe área").setFontSize(9).setFontWeight("bold").setBackground("#e8e8e8").setHorizontalAlignment("center");
+        wsFicha.getRange(12, 9).setValue("Firma RRHH").setFontSize(9).setFontWeight("bold").setBackground("#e8e8e8").setHorizontalAlignment("center");
+      }
+      var rut2   = wsPersonal.getRange(trabajador.fila, 3).getValue();
+      var cargo2 = wsPersonal.getRange(trabajador.fila, 5).getValue();
+      var area2  = wsPersonal.getRange(trabajador.fila, 6).getValue();
+      var result = generarPDFPermiso(trabajador.nombre, rut2, cargo2, area2, fecha, dias, goce, motivo, autoriza);
+      ui.alert("✅ Permiso registrado y PDF generado",
+        "Permiso de " + dias + " día(s) registrado para " + trabajador.nombre + ".\n" +
+        "📄 Folio: " + result.folio + "\n📁 PDF guardado en 'Permisos RRHH' de Drive.\n" +
+        "Firmas: ⏳ pendientes.", ui.ButtonSet.OK);
+
+    // ── AUSENCIA ───────────────────────────────────────────────────────────────
+    } else if (tipo === 2) {
+      var fecha2    = pedirDato(ui, "🚫 Ausencia — Fecha",        "Fecha (dd/mm/aaaa):", hoy);
+      if (fecha2 === null) return;
+      if (!validarFecha(fecha2)) { ui.alert("❌ Fecha inválida."); return; }
+      var dias2     = pedirDato(ui, "🚫 Ausencia — Días",         "¿Cuántos días?", "1");
+      if (dias2 === null) return;
+      var descuento = pedirDato(ui, "🚫 Ausencia — Descuento",    "Monto a descontar (vacío si no aplica):", "");
+      if (descuento === null) return;
+      var obs2      = pedirDato(ui, "🚫 Ausencia — Observación",  "Observación:", "");
+      if (obs2 === null) return;
+
+      var fila2 = buscarPrimeraFilaVacia(wsFicha, 19, 2);
+      escribirFila(wsFicha, fila2, [fecha2, dias2, descuento, obs2, "", "", "", ""]);
+
+      // ✅ FIX CRÍTICO: COL_DIAS_AUSENCIA (15) — separado de vacaciones
+      var diasAusAct = wsPersonal.getRange(trabajador.fila, COL_DIAS_AUSENCIA).getValue() || 0;
+      wsPersonal.getRange(trabajador.fila, COL_DIAS_AUSENCIA).setValue(Number(diasAusAct) + Number(dias2));
+      ui.alert("✅ Ausencia registrada", dias2 + " día(s) registrado(s) para " + trabajador.nombre + ".", ui.ButtonSet.OK);
+
+    // ── VACACIONES ─────────────────────────────────────────────────────────────
+    } else if (tipo === 3) {
+      var desde3  = pedirDato(ui, "🏖️ Vacaciones — Desde",        "Fecha inicio (dd/mm/aaaa):", hoy);
+      if (desde3 === null) return;
+      if (!validarFecha(desde3)) { ui.alert("❌ Fecha de inicio inválida."); return; }
+      var hasta3  = pedirDato(ui, "🏖️ Vacaciones — Hasta",        "Fecha término (dd/mm/aaaa):", hoy);
+      if (hasta3 === null) return;
+      if (!validarFecha(hasta3)) { ui.alert("❌ Fecha de término inválida."); return; }
+      var diasVac = pedirDato(ui, "🏖️ Vacaciones — Días hábiles", "¿Cuántos días hábiles?", "");
+      if (diasVac === null) return;
+      var obs3    = pedirDato(ui, "🏖️ Vacaciones — Observación",  "Observación (opcional):", "");
+      if (obs3 === null) return;
+
+      var diasProg    = wsPersonal.getRange(trabajador.fila, 14).getValue() || 0;
+      // ✅ FIX CRÍTICO: Lee de COL_DIAS_VAC_TOMADOS (16), separado de ausencias
+      var diasTomados = wsPersonal.getRange(trabajador.fila, COL_DIAS_VAC_TOMADOS).getValue() || 0;
+      var saldoAnt    = Number(diasProg) - Number(diasTomados);
+      var saldoNuevo  = saldoAnt - Number(diasVac);
+
+      // ✅ NUEVA VALIDACIÓN: Alerta si saldo queda negativo
+      if (saldoNuevo < 0) {
+        var confirmar = ui.alert("⚠️ Saldo insuficiente",
+          "Saldo disponible: " + saldoAnt.toFixed(2) + " días\n" +
+          "Días solicitados: " + diasVac + "\n" +
+          "Saldo resultante: " + saldoNuevo.toFixed(2) + " días\n\n" +
+          "¿Registrar igualmente con saldo negativo?",
+          ui.ButtonSet.YES_NO);
+        if (confirmar !== ui.Button.YES) return;
+      }
+
+      var fila3 = buscarPrimeraFilaVacia(wsFicha, 25, 2);
+      escribirFila(wsFicha, fila3, [desde3, hasta3, diasVac, saldoAnt.toFixed(2), saldoNuevo.toFixed(2), obs3, "", ""]);
+      // ✅ FIX CRÍTICO: Actualiza COL_DIAS_VAC_TOMADOS (16), NO la columna de ausencias
+      wsPersonal.getRange(trabajador.fila, COL_DIAS_VAC_TOMADOS).setValue(Number(diasTomados) + Number(diasVac));
+      ui.alert("✅ Vacaciones registradas",
+        "Días tomados: " + diasVac + " | Saldo anterior: " + saldoAnt.toFixed(2) + " | Saldo nuevo: " + saldoNuevo.toFixed(2),
+        ui.ButtonSet.OK);
+
+    // ── LICENCIA ───────────────────────────────────────────────────────────────
+    } else if (tipo === 4) {
+      var desde4  = pedirDato(ui, "🏥 Licencia — Desde",        "Fecha inicio (dd/mm/aaaa):", hoy);
+      if (desde4 === null) return;
+      if (!validarFecha(desde4)) { ui.alert("❌ Fecha inválida."); return; }
+      var hasta4  = pedirDato(ui, "🏥 Licencia — Hasta",        "Fecha término (dd/mm/aaaa):", hoy);
+      if (hasta4 === null) return;
+      if (!validarFecha(hasta4)) { ui.alert("❌ Fecha inválida."); return; }
+      var diasLic = pedirDato(ui, "🏥 Licencia — Días",         "¿Cuántos días?", "");
+      if (diasLic === null) return;
+      var tipoLic = pedirDato(ui, "🏥 Licencia — Tipo",         "Tipo (reposo, maternal, accidente laboral):", "Reposo");
+      if (tipoLic === null) return;
+      var folioL  = pedirDato(ui, "🏥 Licencia — Folio",        "N° de folio (si corresponde):", "");
+      if (folioL === null) return;
+      var obs4    = pedirDato(ui, "🏥 Licencia — Observación",  "Observación (opcional):", "");
+      if (obs4 === null) return;
+      var fila4 = buscarPrimeraFilaVacia(wsFicha, 31, 2);
+      escribirFila(wsFicha, fila4, [desde4, hasta4, diasLic, tipoLic, folioL, obs4, "", ""]);
+      ui.alert("✅ Licencia registrada", diasLic + " día(s) para " + trabajador.nombre + ".", ui.ButtonSet.OK);
+
+    // ── HISTORIAL ──────────────────────────────────────────────────────────────
+    } else if (tipo === 5) {
+      var subtipos = { "1": "Cambio de cargo", "2": "Cambio de sueldo",
+                       "3": "Renovación de contrato", "4": "Amonestación", "5": "Observación general" };
+      var respSub = ui.prompt("📜 Historial — Tipo",
+        "1. Cambio de cargo\n2. Cambio de sueldo\n3. Renovación de contrato\n4. Amonestación\n5. Observación general",
+        ui.ButtonSet.OK_CANCEL);
+      if (respSub.getSelectedButton() !== ui.Button.OK) return;
+      var subNum     = respSub.getResponseText().trim();
+      var subTipo    = subtipos[subNum] || "Registro";
+      var valAntes   = pedirDato(ui, "📜 Historial — Valor anterior", "Valor anterior (ej: cargo, sueldo):", "");
+      if (valAntes === null) return;
+      var valDespues = pedirDato(ui, "📜 Historial — Valor nuevo",    "Valor nuevo:", "");
+      if (valDespues === null) return;
+      var detalle    = pedirDato(ui, "📜 Historial — Detalle",        "Descripción / detalle:", "");
+      if (detalle === null) return;
+      var obs5       = pedirDato(ui, "📜 Historial — Observación",    "Observación (opcional):", "");
+      if (obs5 === null) return;
+
+      var fila5 = buscarPrimeraFilaVacia(wsFicha, 37, 2);
+      // ✅ AUDITORÍA: incluye quién hizo el cambio en columna H
+      escribirFila(wsFicha, fila5, [hoy, subTipo, detalle, valAntes, valDespues, obs5, usuario, ""]);
+
+      if (subNum === "2" && valDespues)
+        wsPersonal.getRange(trabajador.fila, 12).setValue(Number(String(valDespues).replace(/\D/g, "")));
+      if (subNum === "1" && valDespues)
+        wsPersonal.getRange(trabajador.fila, 5).setValue(valDespues);
+
+      ui.alert("✅ Historial registrado", subTipo + " registrado para " + trabajador.nombre + ".", ui.ButtonSet.OK);
+    }
+
+    ss.setActiveSheet(wsFicha);
+
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error inesperado al registrar evento",
+      e.message + "\nContacta al administrador.", SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("registrarEvento:", e);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SECCIÓN 4 — PDF PERMISO
+//
+//  🐛 ROOT CAUSE DEL BUG PDF:
+//  El código original llamaba doc.saveAndClose() y LUEGO inmediatamente
+//  DriveApp.getFileById(doc.getId()).getAs("application/pdf"). Sin embargo,
+//  Google Drive necesita un momento para procesar el documento cerrado antes
+//  de poder convertirlo. Sin la espera, getAs() actúa sobre un archivo vacío
+//  o incompleto, generando un PDF en blanco.
+//
+//  ✅ FIX: Agregar Utilities.sleep(1500) entre saveAndClose() y getAs().
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function generarPDFPermiso(nombreTrabajador, rut, cargo, area, fecha, dias, tipoGoce, motivo, autorizadoPor) {
+  try {
+    var nombreDoc = "Permiso - " + nombreTrabajador + " - " + fecha;
+    var doc       = DocumentApp.create(nombreDoc);
+    var body      = doc.getBody();
+    var folio     = generarFolio();
+
+    body.setMarginTop(40);
+    body.setMarginBottom(40);
+    body.setMarginLeft(50);
+    body.setMarginRight(50);
+
+    var hdr = body.appendParagraph("SOLICITUD DE PERMISO LABORAL");
+    hdr.setHeading(DocumentApp.ParagraphHeading.HEADING1);
+    hdr.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+    body.appendParagraph("");
+
+    var infoDoc = body.appendParagraph(
+      "N° Folio: " + folio + "     |     Fecha de emisión: " +
+      Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy")
+    );
+    infoDoc.setAlignment(DocumentApp.HorizontalAlignment.RIGHT);
+
+    body.appendHorizontalRule();
+    body.appendParagraph("");
+    body.appendParagraph("DATOS DEL TRABAJADOR").editAsText().setBold(true);
+
+    var tablaDatos = body.appendTable([
+      ["Nombre completo", String(nombreTrabajador), "RUT",  String(rut || "-")],
+      ["Cargo",           String(cargo || "-"),     "Área", String(area || "-")]
+    ]);
+    tablaDatos.setBorderWidth(0.5);
+    tablaDatos.setColumnWidth(0, 100);
+    tablaDatos.setColumnWidth(1, 180);
+    tablaDatos.setColumnWidth(2, 80);
+    tablaDatos.setColumnWidth(3, 140);
+    for (var i = 0; i < tablaDatos.getNumRows(); i++) {
+      for (var j = 0; j < 4; j++) {
+        var cell = tablaDatos.getRow(i).getCell(j);
+        if (j % 2 === 0) { cell.setBackgroundColor("#EEEEEE"); cell.editAsText().setBold(true); }
+        cell.setPaddingTop(4); cell.setPaddingBottom(4); cell.setPaddingLeft(6); cell.setPaddingRight(6);
+      }
+    }
+
+    body.appendParagraph("");
+    body.appendParagraph("DETALLE DEL PERMISO").editAsText().setBold(true);
+
+    var tablaPermiso = body.appendTable([
+      ["Fecha del permiso", String(fecha || "-"),                         "Días solicitados", String(dias || "-")],
+      ["Tipo de permiso",   "Permiso " + tipoGoce + " goce de sueldo",   "Autorizado por",  String(autorizadoPor || "-")]
+    ]);
+    tablaPermiso.setBorderWidth(0.5);
+    tablaPermiso.setColumnWidth(0, 120);
+    tablaPermiso.setColumnWidth(1, 160);
+    tablaPermiso.setColumnWidth(2, 110);
+    tablaPermiso.setColumnWidth(3, 110);
+    for (var i2 = 0; i2 < tablaPermiso.getNumRows(); i2++) {
+      for (var j2 = 0; j2 < 4; j2++) {
+        var cell2 = tablaPermiso.getRow(i2).getCell(j2);
+        if (j2 % 2 === 0) { cell2.setBackgroundColor("#EEEEEE"); cell2.editAsText().setBold(true); }
+        cell2.setPaddingTop(4); cell2.setPaddingBottom(4); cell2.setPaddingLeft(6); cell2.setPaddingRight(6);
+      }
+    }
+
+    body.appendParagraph("");
+    body.appendParagraph("Motivo del permiso:").editAsText().setBold(true);
+    var tablaMotivo = body.appendTable([[String(motivo || "Sin especificar")]]);
+    tablaMotivo.setBorderWidth(0.5);
+    var celdaMotivo = tablaMotivo.getRow(0).getCell(0);
+    celdaMotivo.setPaddingTop(8); celdaMotivo.setPaddingBottom(28); celdaMotivo.setPaddingLeft(8);
+
+    body.appendParagraph("");
+    body.appendParagraph("");
+    body.appendParagraph("FIRMAS Y AUTORIZACIONES").editAsText().setBold(true);
+    body.appendParagraph("");
+
+    var etiquetasFirma = ["Trabajador solicitante", "Jefe de área", "RRHH / Gerencia"];
+    var nombresFirma   = [String(nombreTrabajador), " ", " "];
+    var tablaFirmas    = body.appendTable();
+    tablaFirmas.setBorderWidth(0.5);
+
+    var filaHdr = tablaFirmas.appendTableRow();
+    for (var hf = 0; hf < 3; hf++) {
+      var cHdr = filaHdr.appendTableCell(etiquetasFirma[hf]);
+      cHdr.setBackgroundColor("#2c3e50");
+      var txtHdr = cHdr.editAsText();
+      txtHdr.setForegroundColor("#FFFFFF"); txtHdr.setBold(true);
+      txtHdr.setFontFamily("Arial"); txtHdr.setFontSize(10);
+      cHdr.setPaddingTop(6); cHdr.setPaddingBottom(6); cHdr.setPaddingLeft(8); cHdr.setPaddingRight(8);
+    }
+
+    var filaFirma = tablaFirmas.appendTableRow();
+    for (var ff = 0; ff < 3; ff++) {
+      var cFirma = filaFirma.appendTableCell();
+      cFirma.clear();
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      var pLinea = cFirma.appendParagraph("_______________________");
+      pLinea.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+      pLinea.editAsText().setFontFamily("Arial").setFontSize(10);
+      var pNombre = cFirma.appendParagraph(nombresFirma[ff]);
+      pNombre.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+      pNombre.editAsText().setFontFamily("Arial").setFontSize(9);
+      var pFecha = cFirma.appendParagraph("Fecha: ___/___/______");
+      pFecha.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+      pFecha.editAsText().setFontFamily("Arial").setFontSize(9);
+      cFirma.setPaddingTop(6); cFirma.setPaddingBottom(10); cFirma.setPaddingLeft(6); cFirma.setPaddingRight(6);
+    }
+
+    body.appendParagraph("");
+    var nota = body.appendParagraph(
+      "Documento generado automáticamente por el sistema de RRHH. " +
+      "Una vez firmado por todas las partes, registrar el estado en el sistema."
+    );
+    nota.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+    nota.editAsText().setItalic(true).setForegroundColor("#888888");
+
+    // ✅ FIX PDF — saveAndClose() + sleep antes de getAs()
+    doc.saveAndClose();
+    Utilities.sleep(1500); // Espera crítica: Drive necesita procesar el Doc antes de convertirlo
+
+    var docFile = DriveApp.getFileById(doc.getId());
+    var pdfBlob = docFile.getAs("application/pdf");
+    pdfBlob.setName(nombreDoc + ".pdf");
+    obtenerCarpeta("Permisos RRHH").createFile(pdfBlob);
+    docFile.setTrashed(true);
+
+    return { folio: folio };
+
+  } catch (e) {
+    console.error("generarPDFPermiso:", e);
+    SpreadsheetApp.getUi().alert("⚠️ Error al generar PDF",
+      "El permiso fue registrado en la ficha, pero falló la generación del PDF.\nError: " + e.message,
+      SpreadsheetApp.getUi().ButtonSet.OK);
+    return { folio: "ERROR" };
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SECCIÓN 5 — MARCAR FIRMAS PERMISOS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function marcarFirma() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    var ui         = SpreadsheetApp.getUi();
+
+    var trabajador = seleccionarTrabajador(ui, wsPersonal);
+    if (!trabajador) { ui.alert("❌ Trabajador no encontrado."); return; }
+
+    var nombreHoja = "📋 " + trabajador.nombre.split(" ").slice(0, 2).join(" ");
+    var wsFicha    = ss.getSheetByName(nombreHoja);
+    if (!wsFicha) { ui.alert("⚠️ La ficha no existe."); return; }
+
+    // Lectura batch de sección permisos
+    var lastRow = wsFicha.getLastRow();
+    var permisosPendientes = [];
+    if (lastRow >= 13) {
+      var permData = wsFicha.getRange(13, 2, lastRow - 12, 8).getValues();
+      for (var pi = 0; pi < permData.length; pi++) {
+        var fechaP = permData[pi][0];
+        var tipoP  = permData[pi][2];
+        if (!fechaP || String(tipoP).toLowerCase().indexOf("permiso") === -1) continue;
+        var fw = permData[pi][5], fj = permData[pi][6], fr = permData[pi][7];
+        if (fw !== "✅" || fj !== "✅" || fr !== "✅")
+          permisosPendientes.push({ fila: 13 + pi, fecha: fechaP, tipo: tipoP, fw: fw, fj: fj, fr: fr });
+      }
+    }
+
+    if (!permisosPendientes.length) {
+      ui.alert("✅ No hay permisos con firmas pendientes para " + trabajador.nombre + ".");
+      return;
+    }
+
+    var listaPermisos = permisosPendientes.map(function(p, i) {
+      var estado = [
+        p.fw === "✅" ? "Trabajador ✅" : "Trabajador ⏳",
+        p.fj === "✅" ? "Jefe ✅"       : "Jefe ⏳",
+        p.fr === "✅" ? "RRHH ✅"       : "RRHH ⏳"
+      ].join(" | ");
+      return (i + 1) + ". " + p.fecha + " — " + p.tipo + "\n   " + estado;
+    }).join("\n\n");
+
+    var resp2 = ui.prompt("✍️ Seleccionar permiso", listaPermisos, ui.ButtonSet.OK_CANCEL);
+    if (resp2.getSelectedButton() !== ui.Button.OK) return;
+    var numP    = parseInt(resp2.getResponseText().trim()) - 1;
+    var permiso = permisosPendientes[numP];
+    if (!permiso) { ui.alert("❌ Opción no válida."); return; }
+
+    var resp3 = ui.prompt("✍️ ¿Qué firma registrar?",
+      "1. Trabajador solicitante\n2. Jefe de área\n3. RRHH / Gerencia\n4. Todas",
+      ui.ButtonSet.OK_CANCEL);
+    if (resp3.getSelectedButton() !== ui.Button.OK) return;
+
+    var cual = resp3.getResponseText().trim();
+    var hoy2 = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy");
+    var nota = "Firmado: " + hoy2 + " por " + obtenerUsuarioActivo();
+
+    if (cual === "1" || cual === "4") wsFicha.getRange(permiso.fila, 7).setValue("✅").setNote(nota);
+    if (cual === "2" || cual === "4") wsFicha.getRange(permiso.fila, 8).setValue("✅").setNote(nota);
+    if (cual === "3" || cual === "4") wsFicha.getRange(permiso.fila, 9).setValue("✅").setNote(nota);
+
+    var fw2 = wsFicha.getRange(permiso.fila, 7).getValue();
+    var fj2 = wsFicha.getRange(permiso.fila, 8).getValue();
+    var fr2 = wsFicha.getRange(permiso.fila, 9).getValue();
+
+    if (fw2 === "✅" && fj2 === "✅" && fr2 === "✅") {
+      wsFicha.getRange(permiso.fila, 2, 1, 8).setBackground("#e8f5e9");
+      ui.alert("✅ Permiso completamente firmado", "Todas las firmas registradas.", ui.ButtonSet.OK);
+    } else {
+      ui.alert("✅ Firma registrada", "Aún quedan firmas pendientes.", ui.ButtonSet.OK);
+    }
+    ss.setActiveSheet(wsFicha);
+
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error al marcar firma", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("marcarFirma:", e);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  SECCIÓN 6 — TELETRABAJO (Ley N°21.220)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function agregarSeccionTeletrabajo(wsFicha) {
+  var lastRow = wsFicha.getLastRow();
+  for (var r = 1; r <= lastRow; r++) {
+    if (String(wsFicha.getRange(r, 2).getValue()).indexOf("REGISTRO DE TELETRABAJO") !== -1) return r;
+  }
+  var startRow = lastRow + 2;
+  wsFicha.setRowHeight(startRow - 1, 10);
+  wsFicha.getRange("B" + startRow + ":I" + startRow).merge();
+  wsFicha.getRange("B" + startRow)
+    .setValue("REGISTRO DE TELETRABAJO")
+    .setFontFamily("Arial").setFontSize(10).setFontWeight("bold")
+    .setFontColor("#FFFFFF").setBackground("#1e6b52")
+    .setHorizontalAlignment("left").setVerticalAlignment("middle");
+  wsFicha.setRowHeight(startRow, 24);
+  var hr      = startRow + 1;
+  var headers = ["Fecha", "Horario entrada", "Horario salida", "Tareas realizadas", "Motivo", "Autorizado por", "Firma trabajador", "Firma jefe área"];
+  var cols    = ["B", "C", "D", "E", "F", "G", "H", "I"];
+  for (var c = 0; c < headers.length; c++) {
+    wsFicha.getRange(cols[c] + hr).setValue(headers[c])
+      .setFontFamily("Arial").setFontSize(9).setFontWeight("bold")
+      .setFontColor("#444444").setBackground("#d5f0e8").setHorizontalAlignment("center");
+  }
+  wsFicha.setRowHeight(hr, 20);
+  for (var dr = hr + 1; dr <= hr + 5; dr++) {
+    for (var c2 = 0; c2 < cols.length; c2++) {
+      wsFicha.getRange(cols[c2] + dr)
+        .setBackground("#ffffff").setFontFamily("Arial").setFontSize(10)
+        .setBorder(true, true, true, true, true, true, "#cccccc", SpreadsheetApp.BorderStyle.DOTTED);
+    }
+    wsFicha.setRowHeight(dr, 20);
+  }
+  return startRow;
+}
+
+function registrarTeletrabajo() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    var ui         = SpreadsheetApp.getUi();
+
+    var trabajador = seleccionarTrabajador(ui, wsPersonal);
+    if (!trabajador) { ui.alert("❌ Trabajador no encontrado."); return; }
+
+    var hoy     = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy");
+    var fecha   = pedirDato(ui, "🏠 Teletrabajo — Fecha",           "Fecha del teletrabajo (dd/mm/aaaa):", hoy);
+    if (fecha === null) return;
+    if (!validarFecha(fecha)) { ui.alert("❌ Fecha inválida."); return; }
+    var entrada = pedirDato(ui, "🏠 Teletrabajo — Horario entrada", "Hora de inicio (ej: 08:30):", "08:30");
+    if (entrada === null) return;
+    var salida  = pedirDato(ui, "🏠 Teletrabajo — Horario salida",  "Hora de término (ej: 17:30):", "17:30");
+    if (salida === null) return;
+    var tareas  = pedirDato(ui, "🏠 Teletrabajo — Tareas",          "Describe brevemente las tareas realizadas:", "");
+    if (tareas === null) return;
+    var motivo  = pedirDato(ui, "🏠 Teletrabajo — Motivo",          "Motivo del teletrabajo:", "Acuerdo con jefatura");
+    if (motivo === null) return;
+    var autoriza = pedirDato(ui, "🏠 Teletrabajo — Autorizado por", "¿Quién autoriza?", "");
+    if (autoriza === null) return;
+
+    var nombreHoja = "📋 " + trabajador.nombre.split(" ").slice(0, 2).join(" ");
+    var wsFicha    = ss.getSheetByName(nombreHoja);
+    if (!wsFicha) { ui.alert("⚠️ La ficha no existe. Usa 'Crear fichas' primero."); return; }
+
+    agregarSeccionTeletrabajo(wsFicha);
+    var filaSeccion = -1;
+    for (var rr = 1; rr <= wsFicha.getLastRow(); rr++) {
+      if (String(wsFicha.getRange(rr, 2).getValue()).indexOf("REGISTRO DE TELETRABAJO") !== -1) {
+        filaSeccion = rr; break;
+      }
+    }
+    if (filaSeccion === -1) { ui.alert("❌ Error al encontrar sección de teletrabajo."); return; }
+
+    var filaData = buscarPrimeraFilaVacia(wsFicha, filaSeccion + 2, 2);
+    var cols2    = ["B", "C", "D", "E", "F", "G", "H", "I"];
+    var vals     = [fecha, entrada, salida, tareas, motivo, autoriza, "⏳", "⏳"];
+    for (var ci = 0; ci < cols2.length; ci++) {
+      wsFicha.getRange(cols2[ci] + filaData)
+        .setValue(vals[ci]).setFontFamily("Arial").setFontSize(10)
+        .setBackground("#f0faf5")
+        .setBorder(true, true, true, true, true, true, "#99ccbb", SpreadsheetApp.BorderStyle.DOTTED);
+    }
+    wsFicha.setRowHeight(filaData, 22);
+
+    var rut   = wsPersonal.getRange(trabajador.fila, 3).getValue();
+    var cargo = wsPersonal.getRange(trabajador.fila, 5).getValue();
+    var area  = wsPersonal.getRange(trabajador.fila, 6).getValue();
+    var result = generarPDFTeletrabajo(trabajador.nombre, rut, cargo, area, fecha, entrada, salida, tareas, motivo, autoriza);
+
+    ss.setActiveSheet(wsFicha);
+    ui.alert("✅ Teletrabajo registrado",
+      "Registro del " + fecha + " para " + trabajador.nombre + ".\n" +
+      "📄 Folio: " + result.folio + "\n📁 PDF en 'Teletrabajo RRHH' de Drive.",
+      ui.ButtonSet.OK);
+
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error al registrar teletrabajo", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("registrarTeletrabajo:", e);
+  }
+}
+
+function generarPDFTeletrabajoManual() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    var ui         = SpreadsheetApp.getUi();
+
+    var trabajador = seleccionarTrabajador(ui, wsPersonal);
+    if (!trabajador) { ui.alert("❌ No encontrado."); return; }
+
+    var nombreHoja = "📋 " + trabajador.nombre.split(" ").slice(0, 2).join(" ");
+    var wsFicha    = ss.getSheetByName(nombreHoja);
+    if (!wsFicha) { ui.alert("⚠️ Ficha no existe."); return; }
+
+    var filaSeccion = -1;
+    for (var rr = 1; rr <= wsFicha.getLastRow(); rr++) {
+      if (String(wsFicha.getRange(rr, 2).getValue()).indexOf("REGISTRO DE TELETRABAJO") !== -1) {
+        filaSeccion = rr; break;
+      }
+    }
+    if (filaSeccion === -1) { ui.alert("⚠️ No hay registros de teletrabajo para este trabajador."); return; }
+
+    // Lectura batch de registros de teletrabajo
+    var lastRow  = wsFicha.getLastRow();
+    var registros = [];
+    if (lastRow > filaSeccion + 1) {
+      var regData = wsFicha.getRange(filaSeccion + 2, 2, lastRow - filaSeccion - 1, 6).getValues();
+      for (var ri = 0; ri < regData.length; ri++) {
+        if (!regData[ri][0]) break;
+        registros.push({ fila: filaSeccion + 2 + ri, fecha: regData[ri][0],
+          entrada: regData[ri][1], salida: regData[ri][2],
+          tareas:  regData[ri][3], motivo: regData[ri][4], autoriza: regData[ri][5] });
+      }
+    }
+    if (!registros.length) { ui.alert("No hay registros de teletrabajo aún."); return; }
+
+    var listaReg = registros.map(function(r, i) {
+      return (i + 1) + ". " + r.fecha + " — " + r.entrada + " a " + r.salida;
+    }).join("\n");
+
+    var resp2  = ui.prompt("📄 Selecciona el registro a reimprimir", listaReg, ui.ButtonSet.OK_CANCEL);
+    if (resp2.getSelectedButton() !== ui.Button.OK) return;
+    var numReg = parseInt(resp2.getResponseText().trim()) - 1;
+    var reg    = registros[numReg];
+    if (!reg) { ui.alert("❌ Registro no válido."); return; }
+
+    var rut   = wsPersonal.getRange(trabajador.fila, 3).getValue();
+    var cargo = wsPersonal.getRange(trabajador.fila, 5).getValue();
+    var area  = wsPersonal.getRange(trabajador.fila, 6).getValue();
+    var result = generarPDFTeletrabajo(trabajador.nombre, rut, cargo, area,
+      reg.fecha, reg.entrada, reg.salida, reg.tareas, reg.motivo, reg.autoriza);
+
+    ui.alert("✅ PDF generado",
+      "📄 Folio: " + result.folio + "\n📁 Guardado en 'Teletrabajo RRHH' de Drive.",
+      ui.ButtonSet.OK);
+
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error al generar PDF", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("generarPDFTeletrabajoManual:", e);
+  }
+}
+
+// ─── Genera el PDF de teletrabajo (con FIX sleep) ────────────────────────────
+function generarPDFTeletrabajo(nombreTrabajador, rut, cargo, area, fecha, entrada, salida, tareas, motivo, autorizadoPor) {
+  try {
+    var folio     = generarFolioTeletrabajo();
+    var nombreDoc = "Teletrabajo - " + nombreTrabajador + " - " + fecha;
+    var doc       = DocumentApp.create(nombreDoc);
+    var body      = doc.getBody();
+
+    body.setMarginTop(36); body.setMarginBottom(40);
+    body.setMarginLeft(50); body.setMarginRight(50);
+
+    var tituloTabla = body.appendTable();
+    tituloTabla.setBorderWidth(0);
+    var filaT    = tituloTabla.appendTableRow();
+    var cTitulo  = filaT.appendTableCell("REGISTRO DE TELETRABAJO");
+    cTitulo.setBackgroundColor("#1e6b52");
+    var txtTitulo = cTitulo.editAsText();
+    txtTitulo.setFontFamily("Arial"); txtTitulo.setFontSize(16);
+    txtTitulo.setBold(true); txtTitulo.setForegroundColor("#FFFFFF");
+    cTitulo.getChild(0).asParagraph().setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+    cTitulo.setPaddingTop(10); cTitulo.setPaddingBottom(10);
+
+    body.appendParagraph("");
+    var infoDoc = body.appendParagraph(
+      "N° Folio: " + folio + "     |     Fecha de emisión: " +
+      Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy")
+    );
+    infoDoc.setAlignment(DocumentApp.HorizontalAlignment.RIGHT);
+    infoDoc.editAsText().setFontFamily("Arial").setFontSize(9).setForegroundColor("#555555");
+    body.appendHorizontalRule();
+    body.appendParagraph("");
+
+    var secTrab = body.appendParagraph("▌ DATOS DEL TRABAJADOR");
+    secTrab.editAsText().setFontFamily("Arial").setFontSize(10).setBold(true).setForegroundColor("#1e6b52");
+    body.appendParagraph("");
+
+    var tablaDatos = body.appendTable([
+      ["Nombre completo", String(nombreTrabajador), "RUT",  String(rut  || "-")],
+      ["Cargo",           String(cargo || "-"),     "Área", String(area || "-")]
+    ]);
+    tablaDatos.setBorderWidth(0.5);
+    tablaDatos.setColumnWidth(0, 110); tablaDatos.setColumnWidth(1, 180);
+    tablaDatos.setColumnWidth(2, 60);  tablaDatos.setColumnWidth(3, 150);
+    for (var i = 0; i < tablaDatos.getNumRows(); i++) {
+      for (var j = 0; j < 4; j++) {
+        var cell = tablaDatos.getRow(i).getCell(j);
+        cell.setPaddingTop(5); cell.setPaddingBottom(5);
+        cell.setPaddingLeft(7); cell.setPaddingRight(7);
+        cell.editAsText().setFontFamily("Arial").setFontSize(10);
+        if (j % 2 === 0) { cell.setBackgroundColor("#e8f5f0"); cell.editAsText().setBold(true).setForegroundColor("#1e6b52"); }
+      }
+    }
+    body.appendParagraph("");
+
+    var secDetalle = body.appendParagraph("▌ DETALLE DEL DÍA DE TELETRABAJO");
+    secDetalle.editAsText().setFontFamily("Arial").setFontSize(10).setBold(true).setForegroundColor("#1e6b52");
+    body.appendParagraph("");
+
+    var tablaDetalle = body.appendTable([
+      ["Fecha",  String(fecha  || "-"), "Horario",        String(entrada || "-") + "  a  " + String(salida || "-")],
+      ["Motivo", String(motivo || "-"), "Autorizado por", String(autorizadoPor  || "-")]
+    ]);
+    tablaDetalle.setBorderWidth(0.5);
+    tablaDetalle.setColumnWidth(0, 100); tablaDetalle.setColumnWidth(1, 160);
+    tablaDetalle.setColumnWidth(2, 110); tablaDetalle.setColumnWidth(3, 130);
+    for (var i2 = 0; i2 < tablaDetalle.getNumRows(); i2++) {
+      for (var j2 = 0; j2 < 4; j2++) {
+        var cell2 = tablaDetalle.getRow(i2).getCell(j2);
+        cell2.setPaddingTop(5); cell2.setPaddingBottom(5);
+        cell2.setPaddingLeft(7); cell2.setPaddingRight(7);
+        cell2.editAsText().setFontFamily("Arial").setFontSize(10);
+        if (j2 % 2 === 0) { cell2.setBackgroundColor("#e8f5f0"); cell2.editAsText().setBold(true).setForegroundColor("#1e6b52"); }
+      }
+    }
+    body.appendParagraph("");
+
+    var secTareas = body.appendParagraph("▌ TAREAS REALIZADAS DURANTE EL DÍA");
+    secTareas.editAsText().setFontFamily("Arial").setFontSize(10).setBold(true).setForegroundColor("#1e6b52");
+    body.appendParagraph("");
+    var tablaTareas = body.appendTable([[String(tareas || "Sin especificar")]]);
+    tablaTareas.setBorderWidth(0.5);
+    var celdaTareas = tablaTareas.getRow(0).getCell(0);
+    celdaTareas.setPaddingTop(8); celdaTareas.setPaddingBottom(35); celdaTareas.setPaddingLeft(10);
+    celdaTareas.editAsText().setFontFamily("Arial").setFontSize(10);
+
+    body.appendParagraph("");
+    body.appendParagraph("");
+    var decl = body.appendParagraph(
+      "Declaro que la información proporcionada sobre el día de teletrabajo es veraz y que " +
+      "cumplí con mis funciones habituales desde mi lugar de trabajo remoto en el horario señalado."
+    );
+    decl.editAsText().setFontFamily("Arial").setFontSize(9.5).setItalic(true).setForegroundColor("#444444");
+    decl.setAlignment(DocumentApp.HorizontalAlignment.JUSTIFY);
+
+    body.appendParagraph("");
+    body.appendParagraph("");
+
+    var secFirmas = body.appendParagraph("▌ FIRMAS Y CONFORMIDAD");
+    secFirmas.editAsText().setFontFamily("Arial").setFontSize(10).setBold(true).setForegroundColor("#1e6b52");
+    body.appendParagraph("");
+
+    var etiquetasFirma = ["Trabajador", "Jefe de Área / Supervisor", "RRHH"];
+    var nombresFirma   = [String(nombreTrabajador), " ", " "];
+    var tablaFirmas    = body.appendTable();
+    tablaFirmas.setBorderWidth(0.5);
+
+    var filaHdrT = tablaFirmas.appendTableRow();
+    for (var hf = 0; hf < 3; hf++) {
+      var cHdrT = filaHdrT.appendTableCell(etiquetasFirma[hf]);
+      cHdrT.setBackgroundColor("#1e6b52");
+      var txtHdrT = cHdrT.editAsText();
+      txtHdrT.setFontFamily("Arial"); txtHdrT.setFontSize(10);
+      txtHdrT.setForegroundColor("#FFFFFF"); txtHdrT.setBold(true);
+      cHdrT.getChild(0).asParagraph().setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+      cHdrT.setPaddingTop(7); cHdrT.setPaddingBottom(7); cHdrT.setPaddingLeft(8); cHdrT.setPaddingRight(8);
+    }
+
+    var filaFirmaT = tablaFirmas.appendTableRow();
+    for (var ff = 0; ff < 3; ff++) {
+      var cFirma = filaFirmaT.appendTableCell();
+      cFirma.clear();
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      cFirma.appendParagraph("").editAsText().setFontSize(10);
+      var pLinea = cFirma.appendParagraph("_________________________");
+      pLinea.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+      pLinea.editAsText().setFontFamily("Arial").setFontSize(10);
+      var pNombre = cFirma.appendParagraph(nombresFirma[ff]);
+      pNombre.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+      pNombre.editAsText().setFontFamily("Arial").setFontSize(9).setBold(ff === 0);
+      var pFecha = cFirma.appendParagraph("Fecha: ___/___/______");
+      pFecha.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+      pFecha.editAsText().setFontFamily("Arial").setFontSize(9);
+      cFirma.setPaddingTop(8); cFirma.setPaddingBottom(12); cFirma.setPaddingLeft(8); cFirma.setPaddingRight(8);
+    }
+
+    body.appendParagraph("");
+    var pie = body.appendParagraph(
+      "Documento generado automáticamente por el sistema de RRHH  •  " +
+      "Ley N° 21.220 Trabajo a Distancia y Teletrabajo  •  " +
+      "Una vez firmado, archivar en carpeta del trabajador."
+    );
+    pie.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+    pie.editAsText().setFontFamily("Arial").setFontSize(8).setItalic(true).setForegroundColor("#999999");
+
+    // ✅ FIX PDF — saveAndClose() + sleep antes de getAs()
+    doc.saveAndClose();
+    Utilities.sleep(1500); // Espera crítica: Drive necesita procesar el Doc antes de convertirlo
+
+    var docFile = DriveApp.getFileById(doc.getId());
+    var pdfBlob = docFile.getAs("application/pdf");
+    pdfBlob.setName(nombreDoc + ".pdf");
+    obtenerCarpeta("Teletrabajo RRHH").createFile(pdfBlob);
+    docFile.setTrashed(true);
+
+    return { folio: folio };
+
+  } catch (e) {
+    console.error("generarPDFTeletrabajo:", e);
+    SpreadsheetApp.getUi().alert("⚠️ Error al generar PDF de teletrabajo",
+      "El registro fue guardado en la ficha, pero falló la generación del PDF.\nError: " + e.message,
+      SpreadsheetApp.getUi().ButtonSet.OK);
+    return { folio: "ERROR" };
+  }
+}
+
+function marcarFirmaTeletrabajo() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    var ui         = SpreadsheetApp.getUi();
+
+    var trabajador = seleccionarTrabajador(ui, wsPersonal);
+    if (!trabajador) { ui.alert("❌ No encontrado."); return; }
+
+    var nombreHoja = "📋 " + trabajador.nombre.split(" ").slice(0, 2).join(" ");
+    var wsFicha    = ss.getSheetByName(nombreHoja);
+    if (!wsFicha) { ui.alert("⚠️ La ficha no existe."); return; }
+
+    var filaSeccion = -1;
+    for (var rr = 1; rr <= wsFicha.getLastRow(); rr++) {
+      if (String(wsFicha.getRange(rr, 2).getValue()).indexOf("REGISTRO DE TELETRABAJO") !== -1) {
+        filaSeccion = rr; break;
+      }
+    }
+    if (filaSeccion === -1) { ui.alert("No hay sección de teletrabajo para este trabajador."); return; }
+
+    var pendientes = [];
+    var lastRow    = wsFicha.getLastRow();
+    if (lastRow > filaSeccion + 1) {
+      var telData = wsFicha.getRange(filaSeccion + 2, 2, lastRow - filaSeccion - 1, 8).getValues();
+      for (var ti = 0; ti < telData.length; ti++) {
+        var fechaR = telData[ti][0];
+        if (!fechaR) break;
+        var fTrab = telData[ti][6], fJefe = telData[ti][7];
+        if (fTrab !== "✅" || fJefe !== "✅")
+          pendientes.push({ fila: filaSeccion + 2 + ti, fecha: fechaR, fTrab: fTrab, fJefe: fJefe });
+      }
+    }
+
+    if (!pendientes.length) {
+      ui.alert("✅ Todos los registros de teletrabajo están firmados para " + trabajador.nombre + ".");
+      return;
+    }
+
+    var listaPend = pendientes.map(function(p, i) {
+      return (i + 1) + ". " + p.fecha +
+        "  [Trabajador: " + (p.fTrab === "✅" ? "✅" : "⏳") +
+        " | Jefe: " + (p.fJefe === "✅" ? "✅" : "⏳") + "]";
+    }).join("\n");
+
+    var resp2 = ui.prompt("✍️ Selecciona el registro a firmar", listaPend, ui.ButtonSet.OK_CANCEL);
+    if (resp2.getSelectedButton() !== ui.Button.OK) return;
+    var numP = parseInt(resp2.getResponseText().trim()) - 1;
+    var reg  = pendientes[numP];
+    if (!reg) { ui.alert("❌ Opción no válida."); return; }
+
+    var resp3 = ui.prompt("✍️ ¿Qué firma registrar?",
+      "1. Trabajador\n2. Jefe de área\n3. Ambas", ui.ButtonSet.OK_CANCEL);
+    if (resp3.getSelectedButton() !== ui.Button.OK) return;
+
+    var cual = resp3.getResponseText().trim();
+    var hoy2 = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy");
+    var nota = "Firmado: " + hoy2 + " por " + obtenerUsuarioActivo();
+
+    if (cual === "1" || cual === "3") wsFicha.getRange(reg.fila, 8).setValue("✅").setNote(nota);
+    if (cual === "2" || cual === "3") wsFicha.getRange(reg.fila, 9).setValue("✅").setNote(nota);
+
+    var fT = wsFicha.getRange(reg.fila, 8).getValue();
+    var fJ = wsFicha.getRange(reg.fila, 9).getValue();
+    if (fT === "✅" && fJ === "✅") {
+      wsFicha.getRange(reg.fila, 2, 1, 8).setBackground("#e8f5e9");
+      ui.alert("✅ Registro completamente firmado", "El teletrabajo del " + reg.fecha + " tiene todas las firmas.", ui.ButtonSet.OK);
+    } else {
+      ui.alert("✅ Firma registrada", "Aún quedan firmas pendientes.", ui.ButtonSet.OK);
+    }
+    ss.setActiveSheet(wsFicha);
+
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error al marcar firma de teletrabajo", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("marcarFirmaTeletrabajo:", e);
+  }
+}
+
+function agregarTeletrabajoAtodos() {
+  try {
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var wsPersonal = ss.getSheetByName(HOJA_PERSONAL);
+    var ui         = SpreadsheetApp.getUi();
+    var lastRow    = wsPersonal.getLastRow();
+    if (lastRow < FILA_INICIO) { ui.alert("No hay trabajadores."); return; }
+
+    var allData      = wsPersonal.getRange(FILA_INICIO, COL_NOMBRE, lastRow - FILA_INICIO + 1, 1).getValues();
+    var actualizadas = 0, omitidas = 0;
+
+    for (var i = 0; i < allData.length; i++) {
+      var nombre = String(allData[i][0]).trim();
+      if (!nombre) continue;
+      var nombreHoja = "📋 " + nombre.split(" ").slice(0, 2).join(" ");
+      var wsFicha    = ss.getSheetByName(nombreHoja);
+      if (!wsFicha) { omitidas++; continue; }
+      var tieneSeccion = false;
+      for (var rr = 1; rr <= wsFicha.getLastRow(); rr++) {
+        if (String(wsFicha.getRange(rr, 2).getValue()).indexOf("REGISTRO DE TELETRABAJO") !== -1) {
+          tieneSeccion = true; break;
+        }
+      }
+      if (tieneSeccion) { omitidas++; continue; }
+      agregarSeccionTeletrabajo(wsFicha);
+      actualizadas++;
+      Utilities.sleep(200);
+    }
+
+    ui.alert("✅ Actualización completada",
+      "Fichas actualizadas: " + actualizadas + "\nOmitidas: " + omitidas,
+      ui.ButtonSet.OK);
+  } catch (e) {
+    SpreadsheetApp.getUi().alert("❌ Error", e.message, SpreadsheetApp.getUi().ButtonSet.OK);
+    console.error("agregarTeletrabajoAtodos:", e);
+  }
+}
+
+// ─── LIMPIAR FORMULARIO ───────────────────────────────────────────────────────
+function limpiarFormulario() {
+  var ss     = SpreadsheetApp.getActiveSpreadsheet();
+  var wsForm = ss.getSheetByName(HOJA_FORMULARIO);
+  if (!wsForm) { SpreadsheetApp.getUi().alert("❌ No se encontró la hoja 'Formulario'."); return; }
+  wsForm.getRange("C2:C17").clearContent();
+  SpreadsheetApp.getUi().alert("🗑️ Formulario limpiado correctamente.");
+}
